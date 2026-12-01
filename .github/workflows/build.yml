@@ -1,0 +1,350 @@
+name: Build APK Nossas Finanças
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: nossas-financas-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  EXPECTED_APPLICATION_ID: com.cris.dividas
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      # 1. Baixar o repositorio
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 2. Identificar o projeto Android
+      - name: Identificar projeto
+        id: p
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARQUIVO=""
+          DIR=""
+
+          mapfile -d '' FILES < <(
+            git ls-files -z -- '*.zip' '*.aaf'
+          )
+
+          if [ "${#FILES[@]}" -gt 0 ]; then
+            TMP="$RUNNER_TEMP/project-files.txt"
+            : > "$TMP"
+
+            for f in "${FILES[@]}"; do
+              TS=$(git log -1 --format=%ct -- "$f")
+              [ -n "$TS" ] || TS=0
+              printf '%s\t%s\n' "$TS" "$f" >> "$TMP"
+            done
+
+            ARQUIVO=$(sort -t $'\t' -k1,1nr "$TMP" |
+              head -1 | cut -f2-)
+
+            mkdir -p proj
+            unzip -q "$ARQUIVO" -d proj
+
+            SETTINGS=$(find proj -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) |
+              sort | head -1)
+
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::O ZIP nao contem settings.gradle."
+              exit 1
+            fi
+
+            DIR=$(dirname "$SETTINGS")
+
+          elif [ -f settings.gradle ] || [ -f settings.gradle.kts ]; then
+            DIR="."
+            ARQUIVO="Projeto na raiz do repositorio"
+          else
+            echo "::error::Nenhum projeto Android encontrado."
+            exit 1
+          fi
+
+          test -f "$DIR/app/build.gradle.kts" || \
+          test -f "$DIR/app/build.gradle" || {
+            echo "::error::app/build.gradle ausente."
+            exit 1
+          }
+
+          rm -f "$DIR/local.properties"
+
+          GV=8.11.1
+          if [ -f "$DIR/gradle/wrapper/gradle-wrapper.properties" ]; then
+            DETECTED=$(sed -n \
+              's/.*gradle-\(.*\)-bin\.zip/\1/p' \
+              "$DIR/gradle/wrapper/gradle-wrapper.properties" |
+              head -1)
+            [ -n "$DETECTED" ] && GV="$DETECTED"
+          fi
+
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "source=$ARQUIVO" >> "$GITHUB_OUTPUT"
+          echo "gv=$GV" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Projeto selecionado"
+            echo "- Projeto: $ARQUIVO"
+            echo "- Diretorio: $DIR"
+            echo "- Gradle: $GV"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "PROJETO: $ARQUIVO"
+          echo "DIRETORIO: $DIR"
+          grep -hE \
+            "versionName|versionCode|applicationId|compileSdk" \
+            "$DIR"/app/build.gradle* || true
+
+      # 3. Instalar Java
+      - name: Configurar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # 4. Preparar Android SDK
+      - name: Preparar Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+              -name sdkmanager -type f | head -1)
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+
+      # 5. Configurar Gradle
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.p.outputs.gv }}
+          cache-disabled: true
+
+      # 6. Compilar APK
+      - name: Compilar APK
+        id: build
+        working-directory: ${{ steps.p.outputs.dir }}
+        shell: bash
+        run: |
+          set -o pipefail
+          : > "$GITHUB_WORKSPACE/build.log"
+
+          ok=0
+          for i in 1 2 3; do
+            echo "Tentativa $i de 3"
+
+            EXTRA=""
+            if [ "$i" -gt 1 ]; then
+              EXTRA="--refresh-dependencies"
+            fi
+
+            if gradle :app:clean :app:assembleDebug $EXTRA \
+              --no-daemon \
+              --stacktrace \
+              --console=plain \
+              "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" \
+              2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"; then
+              ok=1
+              break
+            fi
+
+            sleep $((i * 30))
+          done
+
+          [ "$ok" = 1 ]
+
+      # 7. Mostrar erros reais
+      - name: Resumo do erro
+        if: failure() && steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          grep -E '^e: |What went wrong|Execution failed|Caused by:|Could not |Duplicate class|Manifest merger|AAPT|error:' build.log \
+            | grep -v '^\s*at ' \
+            | awk '!seen[$0]++' | head -n 40 > errors.txt || true
+
+          {
+            echo "## Erro na compilacao"
+            echo '```'
+            cat errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 8. Enviar log em caso de falha
+      - name: Enviar log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # 9. Validar APK e identificar versao
+      - name: Validar APK
+        id: apk
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.p.outputs.dir }}
+        run: |
+          set -euo pipefail
+
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -type f -name "*.apk" | head -1 || true)
+
+          [ -n "$APK" ] || {
+            echo "::error::APK nao encontrado."
+            exit 1
+          }
+
+          unzip -tq "$APK"
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/aapt" dump badging "$APK" > badging.txt
+
+          PKG=$(sed -n \
+            "s/^package: name='\([^']*\)'.*/\1/p" badging.txt)
+
+          VCODE=$(sed -n \
+            "s/.*versionCode='\([^']*\)'.*/\1/p" \
+            badging.txt | head -1)
+
+          VNAME=$(sed -n \
+            "s/.*versionName='\([^']*\)'.*/\1/p" \
+            badging.txt | head -1)
+
+          SIZE=$(stat -c %s "$APK")
+
+          [ "$PKG" = "$EXPECTED_APPLICATION_ID" ] || {
+            echo "::error::Application ID incorreto: $PKG"
+            exit 1
+          }
+
+          [ "$SIZE" -gt 1000000 ] || {
+            echo "::error::APK suspeito ou muito pequeno."
+            exit 1
+          }
+
+          [ -n "$VNAME" ] || {
+            echo "::error::VersionName vazio."
+            exit 1
+          }
+
+          cp "$APK" "$GITHUB_WORKSPACE/Nossas-Financas.apk"
+
+          echo "version=$VNAME" >> "$GITHUB_OUTPUT"
+          echo "versionCode=$VCODE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## APK gerado e validado"
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Projeto | ${{ steps.p.outputs.source }} |"
+            echo "| Versao | $VNAME |"
+            echo "| Version Code | $VCODE |"
+            echo "| Application ID | $PKG |"
+            echo "| Tamanho | $(du -h "$APK" | cut -f1) |"
+            echo "| SHA-256 | $(sha256sum "$APK" | cut -d' ' -f1) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 10. Gerar ZIP do projeto compilado
+      - name: Gerar ZIP atualizado
+        env:
+          PROJECT_DIR: ${{ steps.p.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUT="$GITHUB_WORKSPACE/Nossas-Financas-projeto-atualizado.zip"
+
+          cd "$PROJECT_DIR"
+
+          zip -qr "$OUT" . \
+            -x ".git/*" "*/.git/*" \
+               ".gradle/*" "*/.gradle/*" \
+               "build/*" "*/build/*" \
+               "local.properties" "*/local.properties"
+
+          unzip -tq "$OUT"
+
+          {
+            echo "## Projeto atualizado"
+            echo "- Versao: ${{ steps.apk.outputs.version }}"
+            echo "- Arquivo: Nossas-Financas-projeto-atualizado.zip"
+            echo "- Tamanho: $(du -h "$OUT" | cut -f1)"
+            echo "- SHA-256: $(sha256sum "$OUT" | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 11. Publicar APK e ZIP em uma Release
+      - name: Publicar APK e projeto
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nossas-financas-build-${{ github.run_number }}
+          name: Nossas Finanças v${{ steps.apk.outputs.version }} (build ${{ github.run_number }})
+          make_latest: true
+          fail_on_unmatched_files: true
+
+          body: |
+            =====================================
+                  NOSSAS FINANCAS
+                       ALAN & CRIS
+            =====================================
+
+            VERSAO: v${{ steps.apk.outputs.version }}
+
+            COMPILACAO: ${{ github.run_number }}
+
+            VERSION CODE: ${{ steps.apk.outputs.versionCode }}
+
+            PROJETO ORIGINAL:
+            ${{ steps.p.outputs.source }}
+
+            =====================================
+                  ARQUIVOS DESTA VERSAO
+            =====================================
+
+            1. Nossas-Financas.apk
+
+               Aplicativo Android instalavel.
+               Versao: v${{ steps.apk.outputs.version }}
+
+            2. Nossas-Financas-projeto-atualizado.zip
+
+               Projeto Android completo.
+
+            =====================================
+
+            APK e ZIP foram gerados a partir do
+            mesmo projeto selecionado nesta compilacao.
+
+            Esta e a publicacao mais recente.
+
+          files: |
+            Nossas-Financas.apk
+            Nossas-Financas-projeto-atualizado.zip
+            
