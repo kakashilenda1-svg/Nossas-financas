@@ -183,16 +183,28 @@ jobs:
         if: failure() && steps.build.outcome == 'failure'
         shell: bash
         run: |
-          grep -E '^e: |What went wrong|Execution failed|Caused by:|Could not |Duplicate class|Manifest merger|AAPT|error:' build.log \
+          grep -E '^e: ' build.log \
+            | sed -E 's#^e: file://.*/(java|kotlin)/##' \
+            | awk '!seen[$0]++' | head -n 30 > erros_kotlin.txt || true
+
+          grep -E 'What went wrong|Execution failed|Could not |Duplicate class|Manifest merger|AAPT|error:' build.log \
             | grep -v '^\s*at ' \
-            | awk '!seen[$0]++' | head -n 40 > errors.txt || true
+            | awk '!seen[$0]++' | head -n 10 > erros_outros.txt || true
 
           {
-            echo "## Erro na compilacao"
+            echo "## Erros do Kotlin (arquivo:linha:coluna mensagem)"
             echo '```'
-            cat errors.txt
+            fold -s -w 60 erros_kotlin.txt
+            echo '```'
+            echo "## Outros"
+            echo '```'
+            fold -s -w 60 erros_outros.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r l; do
+            echo "::error::$l"
+          done < erros_kotlin.txt
 
       # 8. Enviar log em caso de falha
       - name: Enviar log
@@ -347,4 +359,3 @@ jobs:
           files: |
             Nossas-Financas.apk
             Nossas-Financas-projeto-atualizado.zip
-            
